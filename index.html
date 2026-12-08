@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>RPG 寻路 · 移动端</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: #0a0a12;
+    position: fixed; inset: 0;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+  #gameCanvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+    text-align: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px; letter-spacing: 0.5px;
+    color: #7CFFB2;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.9);
+    pointer-events: none; z-index: 10;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.55), rgba(0,0,0,0));
+  }
+  #hint {
+    position: fixed; bottom: calc(22px + env(safe-area-inset-bottom));
+    left: 0; right: 0; text-align: center;
+    color: rgba(255,255,255,0.55); font-size: 13px;
+    pointer-events: none; z-index: 10;
+    animation: fadeOutHint 1s ease 6s forwards;
+  }
+  @keyframes fadeOutHint { to { opacity: 0; } }
+
+  /* 安全区探针：把 env() 解析成像素供 JS 读取 */
+  #safe-probe {
+    position: fixed; top: 0; left: 0;
+    width: 0; height: 0;
+    visibility: hidden; pointer-events: none;
+    padding:
+      env(safe-area-inset-top, 0px)
+      env(safe-area-inset-right, 0px)
+      env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<div id="safe-probe" aria-hidden="true"></div>
+<div id="hud">加载中…</div>
+<div id="hint">拖动左下摇杆移动 · 点按地面寻路</div>
+<script>
+"use strict";
+
+// ============ 0. 常量 ============
+const DEFAULT_MAP_URL = 'map.jpg';
+const MAP_ID = 'demo-map';
+const GRID_SIZE = 4;
+const PIXEL_SPEED = 300;
+const INITIAL_ZOOM = 2;
+const FOLLOW_K = 10;
+const TAP_MOVE_THRESHOLD = 12;
+const TAP_TIME_THRESHOLD = 600;
+
+const JOY_DEAD_ZONE = 0.14;
+const PLAYER_COLLIDE_R = 5;
+
+// ============ 1. DOM ============
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const safeProbe = document.getElementById('safe-probe');
+
+// ============ 2. 状态 ============
+let img = new Image();
+let LOGICAL_W = 0, LOGICAL_H = 0;
+let cols = 0, rows = 0;
+let grid = [];
+
+let cssW = 0, cssH = 0, dpr = 1;
+
+const SAFE = { top: 0, right: 0, bottom: 0, left: 0 };
+
+const cam = { x: 0, y: 0, zoom: INITIAL_ZOOM };
+
+let player = { mapId: MAP_ID, x: 0, y: 0 };
+let spawnPoint = { x: 0, y: 0 };
+let otherPlayers = [];
+let currentPath = [];
+let targetMarker = null;
+let customYellowDots = [];
+let isMoving = false;
+let currentSegmentIndex = 0;
+let showDebug = false;
+
+let lastHudText = '';
+
+const activePointers = new Map();
+let tapPointer = null;
+
+const joy = {
+  center: { x: 0, y: 0 },
+  knob:   { x: 0, y: 0 },
+  baseRadius: 76,
+  knobRadius: 32,
+  maxDist: 55,
+  active: false,
+  pointerId: null,
+  anim: 0,
+  value: { x: 0, y: 0 },
+  strength: 0
+};
+
+// ============ 3. 尺寸 / DPR / 安全区 ============
+function readSafeArea() {
+  if (!safeProbe) return;
+  const cs = getComputedStyle(safeProbe);
+  SAFE.top    = parseFloat(cs.paddingTop)    || 0;
+  SAFE.right  = parseFloat(cs.paddingRight)  || 0;
+  SAFE.bottom = parseFloat(cs.paddingBottom) || 0;
+  SAFE.left   = parseFloat(cs.paddingLeft)   || 0;
+}
+
+function resizeCanvas() {
+  readSafeArea();
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cssW = window.innerWidth;
+  cssH = window.innerHeight;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  layoutJoystick();
+  clampCamera();
+}
+window.addEventListener('resize', resizeCanvas);
+window.addEventListener('orientationchange', () => {
+  setTimeout(resizeCanvas, 150);
+  setTimeout(resizeCanvas, 450);
+});
+
+// ============ 4. 坐标转换 ============
+function screenToLogical(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const sx = clientX - rect.left;
+  const sy = clientY - rect.top;
+  return {
+    x: (sx - cssW / 2) / cam.zoom + cam.x,
+    y: (sy - cssH / 2) / cam.zoom + cam.y
+  };
+}
+function logicalToGrid(p) {
+  return { x: Math.floor(p.x / GRID_SIZE), y: Math.floor(p.y / GRID_SIZE) };
+}
+function gridToLogicalCenter(g) {
+  return { x: g.x * GRID_SIZE + GRID_SIZE / 2, y: g.y * GRID_SIZE + GRID_SIZE / 2 };
+}
+function inBounds(gx, gy) { return gx >= 0 && gx < cols && gy >= 0 && gy < rows; }
+function isWalkable(gx, gy) { return inBounds(gx, gy) && grid[gy][gx] === 0; }
+
+// ============ 5. 相机 ============
+function clampCamera() {
+  if (!LOGICAL_W || !LOGICAL_H || !cssW) return;
+  const viewW = cssW / cam.zoom;
+  const viewH = cssH / cam.zoom;
+  if (viewW >= LOGICAL_W) cam.x = LOGICAL_W / 2;
+  else cam.x = Math.max(viewW / 2, Math.min(LOGICAL_W - viewW / 2, cam.x));
+  if (viewH >= LOGICAL_H) cam.y = LOGICAL_H / 2;
+  else cam.y = Math.max(viewH / 2, Math.min(LOGICAL_H - viewH / 2, cam.y));
+}
+
+function updateCamera(dt) {
+  if (!LOGICAL_W) return;
+  const t = 1 - Math.exp(-FOLLOW_K * dt);
+  cam.x += (player.x - cam.x) * t;
+  cam.y += (player.y - cam.y) * t;
+  clampCamera();
+}
+
+function applyCameraTransform() {
+  const k = dpr * cam.zoom;
+  const e = dpr * (cssW / 2 - cam.x * cam.zoom);
+  const f = dpr * (cssH / 2 - cam.y * cam.zoom);
+  ctx.setTransform(k, 0, 0, k, e, f);
+}
+
+// ============ 6. 地图加载 ============
+function loadMapFromURL(url) {
+  hud.textContent = '地图加载中…';
+  img = new Image();
+  img.onload = () => {
+    try { initMap(); }
+    catch (err) { console.error(err); hud.textContent = '地图初始化失败'; }
+  };
+  img.onerror = () => {
+    console.warn('地图加载失败:', url, '→ 使用占位地图');
+    makePlaceholderMap();
+  };
+  img.src = url;
+}
+
+function makePlaceholderMap() {
+  const c = document.createElement('canvas');
+  c.width = 1600; c.height = 1200;
+  const g = c.getContext('2d');
+  g.fillStyle = '#3a5a40';
+  g.fillRect(0, 0, c.width, c.height);
+  g.strokeStyle = 'rgba(255,255,255,0.06)';
+  g.lineWidth = 1;
+  for (let x = 0; x <= c.width; x += 40) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, c.height); g.stroke(); }
+  for (let y = 0; y <= c.height; y += 40) { g.beginPath(); g.moveTo(0, y); g.lineTo(c.width, y); g.stroke(); }
+  g.fillStyle = '#ffffff';
+  g.fillRect(200, 200, 300, 60);
+  g.fillRect(700, 400, 60, 400);
+  g.fillRect(1100, 150, 260, 60);
+  g.fillRect(1000, 800, 60, 300);
+  g.fillRect(300, 800, 500, 60);
+  g.fillStyle = '#ff0000';
+  g.beginPath(); g.arc(800, 600, 20, 0, Math.PI * 2); g.fill();
+
+  img = new Image();
+  img.onload = () => initMap();
+  img.src = c.toDataURL('image/png');
+}
+
+function isWhite(r, g, b) { return r > 170 && g > 170 && b > 170; }
+function isRed(r, g, b) { return r > 180 && g < 120 && b < 120; }
+
+function initMap() {
+  LOGICAL_W = img.width;
+  LOGICAL_H = img.height;
+  cols = Math.floor(LOGICAL_W / GRID_SIZE);
+  rows = Math.floor(LOGICAL_H / GRID_SIZE);
+
+  const off = document.createElement('canvas');
+  off.width = LOGICAL_W; off.height = LOGICAL_H;
+  const offCtx = off.getContext('2d');
+  offCtx.drawImage(img, 0, 0);
+  const data = offCtx.getImageData(0, 0, LOGICAL_W, LOGICAL_H).data;
+
+  grid = Array.from({ length: rows }, () => new Array(cols).fill(0));
+  const redPixels = [];
+
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      let hasWall = false, hasRed = false;
+      const x0 = gx * GRID_SIZE, y0 = gy * GRID_SIZE;
+      const x1 = Math.min(x0 + GRID_SIZE, LOGICAL_W);
+      const y1 = Math.min(y0 + GRID_SIZE, LOGICAL_H);
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = (y * LOGICAL_W + x) * 4;
+          const r = data[idx], gg = data[idx + 1], b = data[idx + 2];
+          if (isWhite(r, gg, b)) hasWall = true;
+          if (isRed(r, gg, b)) hasRed = true;
+        }
+      }
+      grid[gy][gx] = hasWall ? 1 : 0;
+      if (!hasWall && hasRed) redPixels.push(gridToLogicalCenter({ x: gx, y: gy }));
+    }
+  }
+
+  if (redPixels.length > 0) {
+    const sx = redPixels.reduce((s, p) => s + p.x, 0) / redPixels.length;
+    const sy = redPixels.reduce((s, p) => s + p.y, 0) / redPixels.length;
+    spawnPoint = { x: sx, y: sy };
+  } else {
+    spawnPoint = { x: LOGICAL_W / 2, y: LOGICAL_H / 2 };
+  }
+  const safe = findNearestEmpty(logicalToGrid(spawnPoint));
+  spawnPoint = gridToLogicalCenter(safe);
+  player = { mapId: MAP_ID, x: spawnPoint.x, y: spawnPoint.y };
+
+  customYellowDots = [];
+  targetMarker = null;
+  currentPath = [];
+  isMoving = false;
+  currentSegmentIndex = 0;
+
+  cam.zoom = INITIAL_ZOOM;
+  cam.x = player.x;
+  cam.y = player.y;
+  clampCamera();
+
+  spawnOtherPlayers(5);
+}
+
+// ============ 7. 模拟玩家 ============
+function spawnOtherPlayers(count) {
+  otherPlayers = [];
+  let attempts = 0;
+  const maxAttempts = 1000;
+  while (otherPlayers.length < count && attempts < maxAttempts) {
+    attempts++;
+    const gx = Math.floor(Math.random() * cols);
+    const gy = Math.floor(Math.random() * rows);
+    if (!isWalkable(gx, gy)) continue;
+    const pos = gridToLogicalCenter({ x: gx, y: gy });
+    if (Math.hypot(pos.x - player.x, pos.y - player.y) < 50) continue;
+    let tooClose = false;
+    for (const op of otherPlayers) {
+      if (Math.hypot(pos.x - op.x, pos.y - op.y) < 30) { tooClose = true; break; }
+    }
+    if (tooClose) continue;
+    otherPlayers.push({ id: 'p_' + Date.now() + '_' + Math.random(), x: pos.x, y: pos.y });
+  }
+}
+
+// ============ 8. 寻路（A*） ============
+function findNearestEmpty(node) {
+  if (isWalkable(node.x, node.y)) return node;
+  for (let r = 1; r < 12; r++) {
+    for (let i = -r; i <= r; i++) {
+      for (let j = -r; j <= r; j++) {
+        const nx = node.x + i, ny = node.y + j;
+        if (isWalkable(nx, ny)) return { x: nx, y: ny };
+      }
+    }
+  }
+  return node;
+}
+
+const DIRS = [[0,1],[1,0],[0,-1],[-1,0],[1,1],[1,-1],[-1,1],[-1,-1]];
+
+function aStar(startL, endL) {
+  const startNode = findNearestEmpty(logicalToGrid(startL));
+  const endNode = findNearestEmpty(logicalToGrid(endL));
+
+  const openList = [startNode];
+  const closedSet = new Set();
+  startNode.g = 0;
+  startNode.h = Math.hypot(startNode.x - endNode.x, startNode.y - endNode.y);
+  startNode.f = startNode.h;
+  startNode.parent = null;
+
+  while (openList.length > 0) {
+    let current = openList[0], ci = 0;
+    for (let i = 1; i < openList.length; i++) {
+      if (openList[i].f < current.f) { current = openList[i]; ci = i; }
+    }
+    if (current.x === endNode.x && current.y === endNode.y) {
+      const path = [];
+      let c = current;
+      while (c) { path.push(gridToLogicalCenter({ x: c.x, y: c.y })); c = c.parent; }
+      const eg = logicalToGrid(endL);
+      if (isWalkable(eg.x, eg.y)) path[0] = { x: endL.x, y: endL.y };
+      if (path.length > 0) path[path.length - 1] = { x: startL.x, y: startL.y };
+      return optimizePath(path.reverse());
+    }
+    openList.splice(ci, 1);
+    closedSet.add(`${current.x},${current.y}`);
+
+    for (const [dx, dy] of DIRS) {
+      const nx = current.x + dx, ny = current.y + dy;
+      if (!isWalkable(nx, ny)) continue;
+      if (closedSet.has(`${nx},${ny}`)) continue;
+      if (dx !== 0 && dy !== 0) {
+        if (!isWalkable(nx, current.y) || !isWalkable(current.x, ny)) continue;
+      }
+      const gScore = current.g + Math.hypot(dx, dy);
+      const existing = openList.find(n => n.x === nx && n.y === ny);
+      if (!existing) {
+        const nb = { x: nx, y: ny, parent: current };
+        nb.g = gScore;
+        nb.h = Math.hypot(nx - endNode.x, ny - endNode.y);
+        nb.f = nb.g + nb.h;
+        openList.push(nb);
+      } else if (gScore < existing.g) {
+        existing.g = gScore;
+        existing.f = existing.g + existing.h;
+        existing.parent = current;
+      }
+    }
+  }
+  return [];
+}
+
+function optimizePath(path) {
+  if (path.length <= 2) return path;
+  const optimized = [path[0]];
+  let cur = 0;
+  while (cur < path.length - 1) {
+    let far = cur + 1;
+    for (let i = path.length - 1; i > cur + 1; i--) {
+      if (hasLineOfSight(path[cur], path[i])) { far = i; break; }
+    }
+    optimized.push(path[far]);
+    cur = far;
+  }
+  return optimized;
+}
+
+function hasLineOfSight(p1, p2) {
+  let x0 = Math.floor(p1.x / GRID_SIZE), y0 = Math.floor(p1.y / GRID_SIZE);
+  let x1 = Math.floor(p2.x / GRID_SIZE), y1 = Math.floor(p2.y / GRID_SIZE);
+  const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy;
+  while (true) {
+    if (!isWalkable(x0, y0)) return false;
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) { err -= dy; x0 += sx; }
+    if (e2 < dx) { err += dx; y0 += sy; }
+  }
+  return true;
+}
+
+// ============ 9. 碰撞（圆 vs 网格） ============
+function canOccupy(x, y, r) {
+  if (!grid.length) return false;
+  const minGx = Math.floor((x - r) / GRID_SIZE);
+  const maxGx = Math.floor((x + r) / GRID_SIZE);
+  const minGy = Math.floor((y - r) / GRID_SIZE);
+  const maxGy = Math.floor((y + r) / GRID_SIZE);
+
+  for (let gy = minGy; gy <= maxGy; gy++) {
+    for (let gx = minGx; gx <= maxGx; gx++) {
+      if (!isWalkable(gx, gy)) {
+        const rx = gx * GRID_SIZE, ry = gy * GRID_SIZE;
+        const cx = Math.max(rx, Math.min(x, rx + GRID_SIZE));
+        const cy = Math.max(ry, Math.min(y, ry + GRID_SIZE));
+        if (Math.hypot(x - cx, y - cy) < r) return false;
+      }
+    }
+  }
+  return true;
+}
+
+function moveWithCollision(dx, dy) {
+  if (dx !== 0 && canOccupy(player.x + dx, player.y, PLAYER_COLLIDE_R)) {
+    player.x += dx;
+  }
+  if (dy !== 0 && canOccupy(player.x, player.y + dy, PLAYER_COLLIDE_R)) {
+    player.y += dy;
+  }
+}
+
+// ============ 10. 移动更新 ============
+function updateMovement(dt) {
+  if (joy.active) {
+    if (isMoving) {
+      isMoving = false;
+      currentPath = [];
+      targetMarker = null;
+    }
+    if (joy.strength > 0.0001) {
+      const dx = joy.value.x * PIXEL_SPEED * dt;
+      const dy = joy.value.y * PIXEL_SPEED * dt;
+      moveWithCollision(dx, dy);
+    }
+    return;
+  }
+
+  if (!isMoving) return;
+  let distToMove = PIXEL_SPEED * dt;
+  while (distToMove > 0 && currentSegmentIndex < currentPath.length - 1) {
+    const p2 = currentPath[currentSegmentIndex + 1];
+    const dx = p2.x - player.x, dy = p2.y - player.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist <= distToMove) {
+      player.x = p2.x; player.y = p2.y;
+      currentSegmentIndex++;
+      distToMove -= dist;
+    } else {
+      player.x += dx / dist * distToMove;
+      player.y += dy / dist * distToMove;
+      distToMove = 0;
+    }
+  }
+  if (currentSegmentIndex >= currentPath.length - 1) isMoving = false;
+}
+
+// ============ 11. 虚拟摇杆 ============
+function layoutJoystick() {
+  const minSide = Math.min(cssW, cssH);
+  const m = Math.max(16, minSide * 0.05);
+  const R = Math.max(52, Math.min(92, minSide * 0.145));
+
+  joy.baseRadius = R;
+  joy.knobRadius = R * 0.42;
+  joy.maxDist   = R * 0.70;
+
+  joy.center.x = SAFE.left + m + R;
+  joy.center.y = cssH - SAFE.bottom - m - R;
+
+  if (!joy.active) {
+    joy.knob.x = joy.center.x;
+    joy.knob.y = joy.center.y;
+  } else {
+    const dx = joy.knob.x - joy.center.x;
+    const dy = joy.knob.y - joy.center.y;
+    const d = Math.hypot(dx, dy);
+    if (d > joy.maxDist) {
+      joy.knob.x = joy.center.x + dx / d * joy.maxDist;
+      joy.knob.y = joy.center.y + dy / d * joy.maxDist;
+    }
+  }
+}
+
+function setJoyKnob(sx, sy) {
+  let dx = sx - joy.center.x;
+  let dy = sy - joy.center.y;
+  const d = Math.hypot(dx, dy);
+  const maxD = joy.maxDist;
+
+  if (d > maxD) {
+    dx = dx / d * maxD;
+    dy = dy / d * maxD;
+  }
+  joy.knob.x = joy.center.x + dx;
+  joy.knob.y = joy.center.y + dy;
+
+  const nd = Math.hypot(dx, dy);
+  if (nd < 0.001 || maxD <= 0) {
+    joy.value.x = 0; joy.value.y = 0; joy.strength = 0;
+    return;
+  }
+
+  let s = Math.min(1, nd / maxD);
+  s = s <= JOY_DEAD_ZONE ? 0 : (s - JOY_DEAD_ZONE) / (1 - JOY_DEAD_ZONE);
+
+  joy.value.x = (dx / nd) * s;
+  joy.value.y = (dy / nd) * s;
+  joy.strength = s;
+}
+
+function updateJoystick(dt) {
+  const target = joy.active ? 1 : 0;
+  joy.anim += (target - joy.anim) * Math.min(1, dt * 12);
+
+  if (!joy.active) {
+    const k = Math.min(1, dt * 16);
+    joy.knob.x += (joy.center.x - joy.knob.x) * k;
+    joy.knob.y += (joy.center.y - joy.knob.y) * k;
+  }
+}
+
+// ============ 12. 输入（Pointer） ============
+canvas.addEventListener('pointerdown', (e) => {
+  if (!img.complete) return;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+
+  if (joy.pointerId === null) {
+    const d = Math.hypot(sx - joy.center.x, sy - joy.center.y);
+    if (d <= joy.baseRadius * 1.5) {
+      joy.pointerId = e.pointerId;
+      joy.active = true;
+      setJoyKnob(sx, sy);
+      isMoving = false;
+      currentPath = [];
+      targetMarker = null;
+      e.preventDefault();
+      return;
+    }
+  }
+
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (activePointers.size === 1) {
+    tapPointer = {
+      id: e.pointerId,
+      startX: e.clientX, startY: e.clientY,
+      startTime: performance.now(),
+      moved: false
+    };
+  } else if (tapPointer) {
+    tapPointer.moved = true;
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (joy.pointerId === e.pointerId) {
+    const rect = canvas.getBoundingClientRect();
+    setJoyKnob(e.clientX - rect.left, e.clientY - rect.top);
+    e.preventDefault();
+    return;
+  }
+
+  const p = activePointers.get(e.pointerId);
+  if (p) { p.x = e.clientX; p.y = e.clientY; }
+  if (tapPointer && tapPointer.id === e.pointerId && !tapPointer.moved) {
+    const dx = e.clientX - tapPointer.startX;
+    const dy = e.clientY - tapPointer.startY;
+    if (Math.hypot(dx, dy) > TAP_MOVE_THRESHOLD) tapPointer.moved = true;
+  }
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  if (joy.pointerId === e.pointerId) {
+    joy.pointerId = null;
+    joy.active = false;
+    joy.value.x = 0; joy.value.y = 0; joy.strength = 0;
+    try {
+      if (canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {}
+    return;
+  }
+
+  activePointers.delete(e.pointerId);
+  if (!tapPointer || tapPointer.id !== e.pointerId) {
+    if (activePointers.size === 0) tapPointer = null;
+    return;
+  }
+  const elapsed = performance.now() - tapPointer.startTime;
+  const dx = e.clientX - tapPointer.startX;
+  const dy = e.clientY - tapPointer.startY;
+  const dist = Math.hypot(dx, dy);
+  const isTap = !tapPointer.moved && dist <= TAP_MOVE_THRESHOLD && elapsed <= TAP_TIME_THRESHOLD;
+  tapPointer = null;
+  if (isTap) handleTap(e.clientX, e.clientY, e.shiftKey);
+});
+
+canvas.addEventListener('pointercancel', (e) => {
+  if (joy.pointerId === e.pointerId) {
+    joy.pointerId = null;
+    joy.active = false;
+    joy.value.x = 0; joy.value.y = 0; joy.strength = 0;
+    return;
+  }
+  activePointers.delete(e.pointerId);
+  if (tapPointer && tapPointer.id === e.pointerId) tapPointer = null;
+});
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+function handleTap(clientX, clientY, shiftKey) {
+  if (!img.complete || !LOGICAL_W) return;
+  if (joy.active) return;
+
+  const lp = screenToLogical(clientX, clientY);
+  const gp = logicalToGrid(lp);
+
+  if (shiftKey) {
+    if (!inBounds(gp.x, gp.y)) return;
+    const safe = findNearestEmpty(gp);
+    const center = gridToLogicalCenter(safe);
+    if (!customYellowDots.some(d => Math.hypot(d.x - center.x, d.y - center.y) < 10)) {
+      customYellowDots.push({ x: center.x, y: center.y, gx: safe.x, gy: safe.y });
+    }
+    return;
+  }
+
+  if (isMoving) return;
+  currentPath = aStar({ x: player.x, y: player.y }, lp);
+  if (currentPath.length > 1) {
+    targetMarker = currentPath[currentPath.length - 1];
+    isMoving = true;
+    currentSegmentIndex = 0;
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === 'd') showDebug = !showDebug;
+  else if (k === 'c') customYellowDots = [];
+});
+
+// ============ 13. 绘制 ============
+function drawTargetMarker(time) {
+  if (!targetMarker) return;
+  const pulse = (Math.sin(time / 200) + 1) / 2;
+  const baseRadius = 6;
+  const pulseRadius = 10 + pulse * 8;
+  ctx.beginPath();
+  ctx.arc(targetMarker.x, targetMarker.y, pulseRadius, 0, Math.PI * 2);
+  ctx.strokeStyle = `rgba(0,255,255,${0.8 - pulse * 0.8})`;
+  ctx.lineWidth = 2; ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(targetMarker.x, targetMarker.y, baseRadius, 0, Math.PI * 2);
+  ctx.strokeStyle = '#00ffff'; ctx.lineWidth = 2; ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(targetMarker.x, targetMarker.y, 2, 0, Math.PI * 2);
+  ctx.fillStyle = '#00ffff'; ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(targetMarker.x - baseRadius - 3, targetMarker.y);
+  ctx.lineTo(targetMarker.x + baseRadius + 3, targetMarker.y);
+  ctx.moveTo(targetMarker.x, targetMarker.y - baseRadius - 3);
+  ctx.lineTo(targetMarker.x, targetMarker.y + baseRadius + 3);
+  ctx.strokeStyle = 'rgba(0,255,255,0.6)'; ctx.lineWidth = 1; ctx.stroke();
+}
+
+function drawCustomYellowDots() {
+  customYellowDots.forEach(dot => {
+    ctx.beginPath();
+    ctx.arc(dot.x, dot.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFD700'; ctx.fill();
+    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(dot.x, dot.y, 2, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.fill();
+  });
+}
+
+function drawOtherPlayers() {
+  otherPlayers.forEach(op => {
+    ctx.beginPath();
+    ctx.arc(op.x, op.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#2196F3'; ctx.fill();
+    ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(op.x - 1.5, op.y - 1.5, 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.fill();
+  });
+}
+
+/* ============================================================
+   扁平化摇杆绘制
+   主色：纯黑 · 透明度 30%
+   无渐变 / 无光晕 / 无阴影，仅保留纯色填充 + 细描边
+   ============================================================ */
+function drawJoystick() {
+  const c = joy.center, k = joy.knob;
+  const R = joy.baseRadius, kr = joy.knobRadius;
+  const a = joy.anim;
+  const scale = 0.97 + 0.03 * a;   // 激活时极轻微放大
+
+  // —— 底座：黑色 30% 填充 + 深黑细边 ——
+  ctx.beginPath();
+  ctx.arc(c.x, c.y, R * scale, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.30)';
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(0,0,0,' + (0.55 + 0.15 * a).toFixed(2) + ')';
+  ctx.stroke();
+
+  // —— 力度圆弧：扁平纯色 ——
+  if (a > 0.02 && joy.strength > 0.02) {
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, R * scale * 0.84,
+            -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * joy.strength, false);
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,' + (0.50 * a).toFixed(2) + ')';
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+  }
+
+  // —— 中心连线 ——
+  if (a > 0.02) {
+    ctx.beginPath();
+    ctx.moveTo(c.x, c.y);
+    ctx.lineTo(k.x, k.y);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(0,0,0,' + (0.30 * a).toFixed(2) + ')';
+    ctx.stroke();
+  }
+
+  // —— 摇杆头：黑色 30% 填充 + 深黑细边 ——
+  const ks = kr * (0.96 + 0.04 * a);
+  ctx.beginPath();
+  ctx.arc(k.x, k.y, ks, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.30)';
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(0,0,0,' + (0.65 + 0.10 * a).toFixed(2) + ')';
+  ctx.stroke();
+}
+
+function draw(time) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#0a0a12';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  if (img.complete && grid.length) {
+    applyCameraTransform();
+    ctx.drawImage(img, 0, 0, LOGICAL_W, LOGICAL_H);
+
+    const pg = logicalToGrid(player);
+    const text = `L ${player.x.toFixed(0)},${player.y.toFixed(0)}    G ${pg.x},${pg.y}`;
+    if (text !== lastHudText) { hud.textContent = text; lastHudText = text; }
+
+    if (showDebug) {
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          ctx.fillStyle = grid[y][x] === 1 ? 'rgba(255,0,0,0.4)' : 'rgba(0,255,0,0.08)';
+          ctx.fillRect(x * GRID_SIZE, y * GRID_SIZE, GRID_SIZE, GRID_SIZE);
+        }
+      }
+    }
+
+    drawCustomYellowDots();
+    drawOtherPlayers();
+    drawTargetMarker(time);
+
+    if (isMoving && currentPath.length > 0) {
+      ctx.beginPath();
+      ctx.setLineDash([6, 6]);
+      ctx.moveTo(player.x, player.y);
+      for (let i = currentSegmentIndex + 1; i < currentPath.length; i++) {
+        ctx.lineTo(currentPath[i].x, currentPath[i].y);
+      }
+      ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+      ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, 7, 0, Math.PI * 2);
+    ctx.fillStyle = '#ff3333'; ctx.fill();
+    ctx.strokeStyle = 'white'; ctx.lineWidth = 2; ctx.stroke();
+  }
+
+  // 摇杆在最上层（屏幕空间）
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawJoystick();
+}
+
+// ============ 14. 主循环 ============
+let lastFrameTime = 0;
+function loop(t) {
+  let dt = 0;
+  if (lastFrameTime) dt = Math.min((t - lastFrameTime) / 1000, 0.1);
+  lastFrameTime = t;
+
+  updateJoystick(dt);
+  updateMovement(dt);
+  updateCamera(dt);
+  draw(t);
+  requestAnimationFrame(loop);
+}
+
+// ============ 15. 启动 ============
+resizeCanvas();
+loadMapFromURL(DEFAULT_MAP_URL);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
